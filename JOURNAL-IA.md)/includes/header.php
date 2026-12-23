@@ -1,0 +1,1 @@
+<a href="mes-favoris.php" class="<?= $pageCourante === 'mes-favoris.php' ? 'actif' : '' ?>">Mes favoris</a>

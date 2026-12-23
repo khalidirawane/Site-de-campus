@@ -1,0 +1,357 @@
+<?php
+date_default_timezone_set('Africa/Casablanca');
+
+/* ---------- Base de données ---------- */
+$db = new PDO('sqlite:' . __DIR__ . '/campus.db');
+$db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+$db->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
+$db->exec("
+CREATE TABLE IF NOT EXISTS rooms (id INTEGER PRIMARY KEY, name TEXT, type TEXT, capacity INTEGER);
+CREATE TABLE IF NOT EXISTS reservations (id INTEGER PRIMARY KEY, room_id INTEGER, name TEXT, email TEXT,
+  start_at TEXT, end_at TEXT, purpose TEXT, opponent TEXT);
+CREATE TABLE IF NOT EXISTS tournaments (id INTEGER PRIMARY KEY, title TEXT, sport TEXT, date TEXT, place TEXT, info TEXT);
+CREATE TABLE IF NOT EXISTS teams (id INTEGER PRIMARY KEY, tournament_id INTEGER, team TEXT, captain TEXT, email TEXT);
+");
+
+if (!$db->query("SELECT COUNT(*) c FROM rooms")->fetch()['c']) {
+    foreach ([["Salle d'étude A1", 'etude', 12], ["Salle d'étude B2", 'etude', 8], ['Bibliothèque – box 3', 'etude', 4],
+              ['Gymnase principal', 'sport', 30], ['Terrain de basket', 'sport', 10], ['Salle de tennis de table', 'sport', 6]] as $r)
+        $db->prepare("INSERT INTO rooms (name,type,capacity) VALUES (?,?,?)")->execute($r);
+    foreach ([['Tournoi inter-facultés', 'Football en salle', '+14 days', 'Gymnase principal', 'Équipes de 5 joueurs, élimination directe.'],
+              ['Coupe de basket 3x3', 'Basket-ball', '+28 days', 'Terrain de basket', 'Équipes de 3 joueurs, matchs de 10 minutes.']] as $t)
+        $db->prepare("INSERT INTO tournaments (title,sport,date,place,info) VALUES (?,?,?,?,?)")
+           ->execute([$t[0], $t[1], date('Y-m-d', strtotime($t[2])), $t[3], $t[4]]);
+}
+
+/* ---------- Petits outils ---------- */
+function h($s) { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
+function p($k) { return trim($_POST[$k] ?? ''); }
+function back($ok, $msg, $to) { header('Location: ?' . ($ok ? 'ok' : 'err') . '=' . urlencode($msg) . '#' . $to); exit; }
+function fdt($s) { return date('d/m H:i', strtotime($s)); }
+
+/* Photo : images/room-ID.jpg si elle existe, sinon une illustration */
+function photo($id, $type) {
+    foreach (['jpg', 'jpeg', 'png', 'webp'] as $e)
+        if (is_file(__DIR__ . "/images/room-$id.$e")) return "<img class='ph' src='images/room-$id.$e' alt=''>";
+    if ($type === 'sport') return '<div class="ph"><svg viewBox="0 0 320 160" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+      <rect width="320" height="160" fill="#e9a73a"/><g fill="none" stroke="#fff" stroke-width="3"><rect x="20" y="20" width="280" height="120"/>
+      <path d="M160 20V140"/><circle cx="160" cy="80" r="26"/><rect x="20" y="55" width="50" height="50"/><rect x="250" y="55" width="50" height="50"/></g>
+      <circle cx="105" cy="78" r="11" fill="#0e2240"/><path d="M94 78H116M105 67V89" stroke="#e9a73a" stroke-width="2"/></svg></div>';
+    return '<div class="ph"><svg viewBox="0 0 320 160" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+      <rect width="320" height="160" fill="#d6ebee"/><rect y="118" width="320" height="42" fill="#bfa982"/>
+      <rect x="30" y="18" width="80" height="62" fill="#a9d3dc" stroke="#12808a" stroke-width="4"/><path d="M70 18V80M30 49H110" stroke="#12808a" stroke-width="3"/>
+      <rect x="40" y="100" width="240" height="14" fill="#6f5232"/><rect x="60" y="114" width="8" height="46" fill="#6f5232"/><rect x="252" y="114" width="8" height="46" fill="#6f5232"/>
+      <rect x="130" y="74" width="64" height="26" fill="#0e2240"/><rect x="122" y="100" width="80" height="4" fill="#5d6b70"/>
+      <rect x="225" y="86" width="40" height="14" fill="#12808a"/><rect x="230" y="72" width="34" height="14" fill="#f3b43f"/><rect x="228" y="60" width="38" height="12" fill="#0e2240"/>
+      <path d="M80 100V62" stroke="#0e2240" stroke-width="3"/><path d="M66 62H94L86 46H74Z" fill="#f3b43f"/></svg></div>';
+}
+
+/* ---------- Formulaires ---------- */
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+
+    if (p('do') === 'reserver') {
+        $d = p('date'); $a = p('start'); $b = p('end'); $match = p('purpose') === 'match';
+        $s = $db->prepare("SELECT * FROM rooms WHERE id=?"); $s->execute([(int)p('room')]); $room = $s->fetch();
+        $start = "$d $a:00"; $end = "$d $b:00";
+
+        if (!$room || p('name') === '' || !filter_var(p('email'), FILTER_VALIDATE_EMAIL))
+            back(0, "Indiquez votre nom, un e-mail valide et une salle.", 'reserver');
+        if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $d) || !preg_match('/^\d{2}:\d{2}$/', $a) || !preg_match('/^\d{2}:\d{2}$/', $b))
+            back(0, "Choisissez une date et des heures valides.", 'reserver');
+        if ($b <= $a) back(0, "L'heure de fin doit être après l'heure de début.", 'reserver');
+        if ($a < '08:00' || $b > '22:00') back(0, "Les salles sont ouvertes de 08:00 à 22:00.", 'reserver');
+        if (strtotime($start) < time()) back(0, "Ce créneau est déjà passé.", 'reserver');
+        if ($match && $room['type'] !== 'sport') back(0, "Un match se réserve dans une salle de sport.", 'reserver');
+        if ($match && p('opponent') === '') back(0, "Indiquez l'équipe adverse pour le match.", 'reserver');
+
+        $c = $db->prepare("SELECT 1 FROM reservations WHERE room_id=? AND start_at < ? AND end_at > ?");
+        $c->execute([$room['id'], $end, $start]);
+        if ($c->fetch()) back(0, "Ce créneau est déjà pris. Choisissez une autre heure.", 'reserver');
+
+        $db->prepare("INSERT INTO reservations (room_id,name,email,start_at,end_at,purpose,opponent) VALUES (?,?,?,?,?,?,?)")
+           ->execute([$room['id'], p('name'), p('email'), $start, $end, $match ? 'match' : 'etude', $match ? p('opponent') : '']);
+        back(1, "Réservation confirmée pour " . $room['name'] . ". À bientôt sur le campus !", 'reserver');
+    }
+
+    if (p('do') === 'equipe') {
+        $t = (int)p('tournament');
+        if (p('team') === '' || p('captain') === '' || !filter_var(p('email'), FILTER_VALIDATE_EMAIL))
+            back(0, "Indiquez le nom de l'équipe, le capitaine et un e-mail valide.", 'tournois');
+        $c = $db->prepare("SELECT 1 FROM teams WHERE tournament_id=? AND lower(team)=lower(?)"); $c->execute([$t, p('team')]);
+        if ($c->fetch()) back(0, "Une équipe porte déjà ce nom dans ce tournoi.", 'tournois');
+        $db->prepare("INSERT INTO teams (tournament_id,team,captain,email) VALUES (?,?,?,?)")
+           ->execute([$t, p('team'), p('captain'), p('email')]);
+        back(1, "Équipe « " . p('team') . " » inscrite. Bonne chance !", 'tournois');
+    }
+}
+
+/* ---------- Données pour la page ---------- */
+$rooms = $db->query("SELECT * FROM rooms ORDER BY type, name")->fetchAll();
+$planning = $db->prepare("SELECT r.*, rooms.name AS room FROM reservations r JOIN rooms ON rooms.id=r.room_id
+                          WHERE r.end_at > ? ORDER BY r.start_at LIMIT 8");
+$planning->execute([date('Y-m-d H:i:s')]); $planning = $planning->fetchAll();
+$tournois = $db->query("SELECT t.*, (SELECT COUNT(*) FROM teams WHERE tournament_id=t.id) AS n,
+                        (SELECT GROUP_CONCAT(team, ', ') FROM teams WHERE tournament_id=t.id) AS noms
+                        FROM tournaments t ORDER BY date")->fetchAll();
+$mois = ['jan', 'fév', 'mar', 'avr', 'mai', 'juin', 'juil', 'août', 'sep', 'oct', 'nov', 'déc'];
+?><!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Réservations – Université Mundiapolis</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+  :root { --ink:#0e2240; --teal:#12808a; --gold:#f3b43f; --mist:#eef2f7; --line:#d8e0ea; --muted:#5b6b82; }
+  * { box-sizing:border-box; }
+  html { scroll-behavior:smooth; scroll-padding-top:70px; }
+  body { margin:0; font:16px/1.6 'Sora', system-ui, -apple-system, 'Segoe UI', sans-serif; color:var(--ink); background:#fff; }
+  [hidden] { display:none !important; }
+  .wrap { max-width:1040px; margin:auto; padding:0 22px; }
+  section { padding:64px 0; }
+  h2 { font-size:1.75rem; margin:0 0 6px; letter-spacing:-.01em; }
+  .lead { color:var(--muted); margin:0 0 28px; max-width:560px; }
+
+  header { position:sticky; top:0; z-index:5; background:#ffffffee; backdrop-filter:blur(8px); border-bottom:1px solid var(--line); }
+  .nav { display:flex; align-items:center; gap:26px; height:62px; }
+  .logo { display:flex; align-items:center; gap:10px; font-weight:700; text-decoration:none; margin-right:auto; }
+  .nav a.l { text-decoration:none; color:var(--muted); font-size:.93rem; }
+  .nav a.l:hover { color:var(--ink); }
+  @media (max-width:640px) { .nav a.l { display:none; } }
+
+  .hero { position:relative; background:var(--ink); color:#fff; overflow:hidden; }
+  .zel { position:absolute; inset:0; width:100%; height:100%;
+         -webkit-mask-image:linear-gradient(to right, transparent 20%, #000); mask-image:linear-gradient(to right, transparent 20%, #000); }
+  .hero .wrap { position:relative; padding-top:88px; padding-bottom:96px; }
+  .hero h1 { font-size:clamp(2rem, 5vw, 3.3rem); line-height:1.12; letter-spacing:-.02em; margin:0 0 16px; max-width:620px; }
+  .hero p { max-width:470px; color:#c4d2e6; margin:0 0 30px; }
+
+  .btn { display:inline-block; background:var(--gold); color:var(--ink); border:0; border-radius:999px; padding:12px 26px;
+         font:inherit; font-weight:600; cursor:pointer; text-decoration:none; transition:transform .15s, background .15s; }
+  .btn:hover { transform:translateY(-2px); }
+  .btn.ghost { background:none; color:#fff; border:1.5px solid #ffffff66; margin-left:10px; }
+  .btn.small { padding:7px 18px; font-size:.86rem; background:var(--ink); color:#fff; }
+  .btn.small:hover { background:var(--teal); }
+  .msg { text-align:center; padding:12px 22px; font-weight:600; }
+  .msg.ok { background:#d9f3e4; color:#0d5a31; } .msg.err { background:#fde2de; color:#8a1c10; }
+
+  .chips { display:flex; gap:10px; margin-bottom:24px; }
+  .chip { border:1.5px solid var(--line); background:#fff; border-radius:999px; padding:6px 18px; font:inherit; font-size:.9rem; cursor:pointer; }
+  .chip.on { background:var(--ink); color:#fff; border-color:var(--ink); }
+  .rooms { display:grid; grid-template-columns:repeat(auto-fill, minmax(250px, 1fr)); gap:22px; }
+  .room { border:1px solid var(--line); border-radius:16px; overflow:hidden; background:#fff; transition:transform .2s, box-shadow .2s; }
+  .room:hover { transform:translateY(-4px); box-shadow:0 16px 30px -20px #0e2240aa; }
+  .ph { display:block; width:100%; height:150px; object-fit:cover; }
+  .ph svg { width:100%; height:100%; display:block; }
+  .body { padding:14px 16px 18px; }
+  .body h3 { margin:8px 0 0; font-size:1.05rem; }
+  .body p { margin:0 0 12px; color:var(--muted); font-size:.9rem; }
+  .tag { font-size:.78rem; font-weight:600; padding:2px 11px; border-radius:999px; }
+  .tag.etude { background:#d9f0f1; color:#0b5961; } .tag.sport { background:#fdeccb; color:#7a5209; }
+
+  #reserver { background:var(--mist); }
+  .cols { display:grid; grid-template-columns:1.1fr 1fr; gap:36px; align-items:start; }
+  @media (max-width:800px) { .cols { grid-template-columns:1fr; } }
+  form.card { background:#fff; border-radius:16px; padding:24px; transition:box-shadow .3s; }
+  form.card.flash { box-shadow:0 0 0 4px var(--gold); }
+  label { display:block; font-weight:600; font-size:.86rem; margin:14px 0 5px; }
+  input, select { width:100%; padding:10px 12px; border:1.5px solid var(--line); border-radius:10px; font:inherit; background:#fff; color:var(--ink); }
+  input:focus, select:focus { outline:none; border-color:var(--teal); box-shadow:0 0 0 3px #12808a33; }
+  .row { display:flex; gap:12px; } .row > div { flex:1; }
+  #sum { margin:18px 0; padding:11px 14px; background:var(--mist); border-radius:10px; font-size:.9rem; }
+  .slot { display:flex; gap:14px; padding:12px 0; border-bottom:1px solid #cdd7e4; font-size:.92rem; }
+  .slot b { min-width:104px; } .slot span { color:var(--muted); }
+  h3.sm { margin:0 0 6px; font-size:1.05rem; }
+
+  .t { display:grid; grid-template-columns:78px 1fr; gap:20px; padding:22px 0; border-bottom:1px solid var(--line); }
+  .date { background:var(--ink); color:#fff; border-radius:14px; text-align:center; padding:10px 0; height:fit-content; }
+  .date b { display:block; font-size:1.7rem; line-height:1.1; } .date span { font-size:.8rem; color:var(--gold); }
+  .t h3 { margin:0; font-size:1.1rem; } .t p { margin:2px 0 8px; color:var(--muted); font-size:.92rem; }
+  details.join { margin-top:10px; }
+  details.join summary { list-style:none; display:inline-block; cursor:pointer; }
+  details.join summary::-webkit-details-marker { display:none; }
+  details.join form { margin-top:12px; max-width:420px; }
+  details.join input { margin-bottom:8px; }
+
+  .faq { border-bottom:1px solid var(--line); padding:14px 0; max-width:720px; }
+  .faq summary { font-weight:600; cursor:pointer; } .faq p { margin:8px 0 0; color:var(--muted); }
+
+  footer { background:var(--ink); color:#c4d2e6; padding:52px 0 22px; }
+  .fcols { display:grid; grid-template-columns:1.4fr 1fr 1fr; gap:32px; }
+  @media (max-width:700px) { .fcols { grid-template-columns:1fr; } }
+  footer h4 { color:#fff; margin:0 0 10px; font-size:1rem; }
+  footer a { display:block; color:#c4d2e6; text-decoration:none; margin:4px 0; } footer a:hover { color:var(--gold); }
+  footer p { margin:0 0 6px; font-size:.92rem; }
+  .copy { border-top:1px solid #ffffff22; margin-top:34px; padding-top:16px; font-size:.84rem; }
+  :focus-visible { outline:3px solid var(--gold); outline-offset:2px; }
+  @media (prefers-reduced-motion:reduce) { * { transition:none !important; } html { scroll-behavior:auto; } }
+</style>
+</head>
+<body>
+
+<header><div class="wrap nav">
+  <a class="logo" href="#">
+    <svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true"><g fill="none" stroke="#12808a" stroke-width="2.2"><rect x="5" y="5" width="16" height="16"/><rect x="5" y="5" width="16" height="16" transform="rotate(45 13 13)"/></g></svg>
+    Mundiapolis · Réservations
+  </a>
+  <a class="l" href="#salles">Salles</a><a class="l" href="#reserver">Réserver</a>
+  <a class="l" href="#tournois">Tournois</a><a class="l" href="#aide">Aide</a>
+</div></header>
+
+<?php if (!empty($_GET['ok'])): ?><div class="msg ok" role="status"><?= h($_GET['ok']) ?></div><?php endif; ?>
+<?php if (!empty($_GET['err'])): ?><div class="msg err" role="alert"><?= h($_GET['err']) ?></div><?php endif; ?>
+
+<div class="hero">
+  <svg class="zel" aria-hidden="true"><defs><pattern id="z" width="64" height="64" patternUnits="userSpaceOnUse">
+    <g fill="none" stroke="#fff" stroke-opacity=".14" stroke-width="1.5"><rect x="14" y="14" width="36" height="36"/>
+    <rect x="14" y="14" width="36" height="36" transform="rotate(45 32 32)"/></g></pattern></defs>
+    <rect width="100%" height="100%" fill="url(#z)"/></svg>
+  <div class="wrap">
+    <h1>Votre salle est libre. Réservez-la en une minute.</h1>
+    <p>Salles d'étude, gymnase et terrains du campus Mundiapolis. Choisissez un créneau, il est confirmé tout de suite.</p>
+    <a class="btn" href="#reserver">Réserver une salle</a><a class="btn ghost" href="#tournois">Voir les tournois</a>
+  </div>
+</div>
+
+<section id="salles"><div class="wrap">
+  <h2>Nos salles</h2>
+  <p class="lead">Étudiez au calme ou jouez : filtrez, puis cliquez sur « Réserver » pour remplir le formulaire.</p>
+  <div class="chips">
+    <button class="chip on" data-f="all">Toutes</button><button class="chip" data-f="etude">Étude</button><button class="chip" data-f="sport">Sport</button>
+  </div>
+  <div class="rooms">
+  <?php foreach ($rooms as $r): ?>
+    <article class="room" data-type="<?= h($r['type']) ?>">
+      <?= photo($r['id'], $r['type']) ?>
+      <div class="body">
+        <span class="tag <?= h($r['type']) ?>"><?= $r['type'] === 'sport' ? 'Sport' : 'Étude' ?></span>
+        <h3><?= h($r['name']) ?></h3>
+        <p><?= (int)$r['capacity'] ?> places</p>
+        <button class="btn small" data-pick="<?= $r['id'] ?>">Réserver</button>
+      </div>
+    </article>
+  <?php endforeach; ?>
+  </div>
+</div></section>
+
+<section id="reserver"><div class="wrap">
+  <h2>Réserver un créneau</h2>
+  <p class="lead">Ouvert de 08:00 à 22:00. Pour un match, choisissez une salle de sport.</p>
+  <div class="cols">
+    <form class="card" id="form" method="post"><input type="hidden" name="do" value="reserver">
+      <label for="name">Nom complet</label><input id="name" name="name" required>
+      <label for="email">E-mail étudiant</label><input id="email" type="email" name="email" required>
+      <label for="room">Salle</label>
+      <select id="room" name="room">
+        <?php foreach ($rooms as $r): ?><option value="<?= $r['id'] ?>" data-type="<?= h($r['type']) ?>"><?= h($r['name']) ?></option><?php endforeach; ?>
+      </select>
+      <label for="date">Date</label><input id="date" type="date" name="date" min="<?= date('Y-m-d') ?>" required>
+      <div class="row">
+        <div><label for="start">Début</label><input id="start" type="time" name="start" min="08:00" max="22:00" required></div>
+        <div><label for="end">Fin</label><input id="end" type="time" name="end" min="08:00" max="22:00" required></div>
+      </div>
+      <label for="purpose">Usage</label>
+      <select id="purpose" name="purpose"><option value="etude">Étude / révision</option><option value="match">Match</option></select>
+      <div id="opp" hidden><label for="opponent">Équipe adverse</label><input id="opponent" name="opponent" placeholder="Ex. Équipe de la faculté de droit"></div>
+      <div id="sum">Choisissez un créneau pour voir le résumé.</div>
+      <button class="btn" type="submit">Confirmer la réservation</button>
+    </form>
+
+    <div>
+      <h3 class="sm">Prochains créneaux occupés</h3>
+      <?php if (!$planning): ?><p class="lead">Aucune réservation : toutes les salles sont libres.</p><?php endif; ?>
+      <?php foreach ($planning as $x): ?>
+        <div class="slot"><b><?= fdt($x['start_at']) ?></b>
+          <div><?= h($x['room']) ?><br><span><?= $x['purpose'] === 'match' ? 'Match vs ' . h($x['opponent']) : 'Étude' ?>, jusqu'à <?= date('H:i', strtotime($x['end_at'])) ?></span></div></div>
+      <?php endforeach; ?>
+    </div>
+  </div>
+</div></section>
+
+<section id="tournois"><div class="wrap">
+  <h2>Tournois à venir</h2>
+  <p class="lead">Découvrez les compétitions du campus et inscrivez votre équipe.</p>
+  <?php foreach ($tournois as $t): $ts = strtotime($t['date']); ?>
+    <div class="t">
+      <div class="date"><b><?= date('d', $ts) ?></b><span><?= $mois[date('n', $ts) - 1] ?></span></div>
+      <div>
+        <h3><?= h($t['title']) ?></h3>
+        <p><?= h($t['sport']) ?> · <?= h($t['place']) ?><br><?= h($t['info']) ?></p>
+        <p><strong><?= (int)$t['n'] ?></strong> équipe(s) inscrite(s)<?= $t['noms'] ? ' : ' . h($t['noms']) : '' ?></p>
+        <details class="join"><summary class="btn small">Inscrire mon équipe</summary>
+          <form method="post"><input type="hidden" name="do" value="equipe"><input type="hidden" name="tournament" value="<?= $t['id'] ?>">
+            <input name="team" placeholder="Nom de l'équipe" required aria-label="Nom de l'équipe">
+            <input name="captain" placeholder="Nom du capitaine" required aria-label="Nom du capitaine">
+            <input type="email" name="email" placeholder="E-mail du capitaine" required aria-label="E-mail du capitaine">
+            <button class="btn small" type="submit">Valider l'inscription</button></form>
+        </details>
+      </div>
+    </div>
+  <?php endforeach; ?>
+</div></section>
+
+<section id="aide" style="background:var(--mist)"><div class="wrap">
+  <h2>Besoin d'aide ?</h2>
+  <p class="lead">Les réponses aux questions les plus fréquentes.</p>
+  <details class="faq"><summary>Comment réserver une salle ?</summary><p>Choisissez la salle, la date et l'heure dans le formulaire, puis cliquez sur « Confirmer ». La réservation est immédiate.</p></details>
+  <details class="faq"><summary>Puis-je réserver un terrain pour un match ?</summary><p>Oui. Choisissez une salle de sport, sélectionnez « Match » et indiquez l'équipe adverse.</p></details>
+  <details class="faq"><summary>Le créneau que je veux est déjà pris.</summary><p>Consultez la liste « Prochains créneaux occupés » et choisissez une autre heure ou une autre salle.</p></details>
+  <details class="faq"><summary>Comment annuler une réservation ?</summary><p>Écrivez au service vie étudiante (voir en bas de page) en indiquant votre nom, la salle et l'heure.</p></details>
+</div></section>
+
+<footer id="contact"><div class="wrap">
+  <div class="fcols">
+    <div>
+      <h4>Université Mundiapolis</h4>
+      <p>Casablanca, Maroc</p>
+    </div>
+    <div>
+      <h4>Aide</h4>
+      <a href="#aide">Questions fréquentes</a>
+      <!-- À remplacer par l'e-mail réel du service vie étudiante -->
+      <a href="mailto:vie.etudiante@exemple.ma">Contacter la vie étudiante</a>
+      <p>Salles ouvertes de 08:00 à 22:00</p>
+    </div>
+    <div>
+      <h4>Navigation</h4>
+      <a href="#salles">Salles</a><a href="#reserver">Réserver</a><a href="#tournois">Tournois</a>
+    </div>
+  </div>
+  <div class="copy">© <?= date('Y') ?> Université Mundiapolis · Projet étudiant</div>
+</div></footer>
+
+<script>
+  const $ = s => document.querySelector(s);
+
+  // 1. Filtrer les salles (Toutes / Étude / Sport)
+  document.querySelectorAll('.chip').forEach(b => b.onclick = () => {
+    document.querySelectorAll('.chip').forEach(c => c.classList.toggle('on', c === b));
+    document.querySelectorAll('.room').forEach(r => r.hidden = b.dataset.f !== 'all' && r.dataset.type !== b.dataset.f);
+  });
+
+  // 2. Cliquer sur « Réserver » : la salle est choisie dans le formulaire
+  document.querySelectorAll('[data-pick]').forEach(b => b.onclick = () => {
+    $('#room').value = b.dataset.pick; update();
+    $('#reserver').scrollIntoView();
+    $('#form').classList.add('flash'); setTimeout(() => $('#form').classList.remove('flash'), 1400);
+  });
+
+  // 3. Résumé en direct + champ « adversaire » seulement pour un match
+  function mins(t) { const [h, m] = t.split(':'); return h * 60 + +m; }
+  function update() {
+    const sport = $('#room').selectedOptions[0].dataset.type === 'sport';
+    $('#purpose').querySelector('[value=match]').disabled = !sport;
+    if (!sport) $('#purpose').value = 'etude';
+    $('#opp').hidden = $('#purpose').value !== 'match';
+    const d = $('#date').value, a = $('#start').value, b = $('#end').value, sum = $('#sum');
+    if (!d || !a || !b) { sum.textContent = 'Choisissez un créneau pour voir le résumé.'; return; }
+    const n = mins(b) - mins(a);
+    sum.textContent = n <= 0 ? "L'heure de fin doit être après le début."
+      : `${$('#room').selectedOptions[0].text} · ${d.split('-').reverse().join('/')} · ${a} à ${b} (${Math.floor(n / 60)} h ${n % 60} min)`;
+  }
+  ['#room', '#purpose', '#date', '#start', '#end'].forEach(s => $(s).addEventListener('input', update));
+  update();
+</script>
+</body>
+</html>
